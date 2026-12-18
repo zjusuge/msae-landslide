@@ -1,20 +1,20 @@
 """Verified daily gain histories, reference and analogue construction, and residual channels."""
 
-import numpy as np, pandas as pd
+import numpy as np
+import pandas as pd
 from scipy.special import expit
-from .components import trajectory_terms, terms, skill, analog, one, stream, reliability
-
-THETA = np.array(
-    [
-        16.6692165577274,
-        0.7211690697353332,
-        0.6809783531352878,
-        0.15411550058051943,
-        0.37530891053378584,
-        1.0,
-    ]
+from .components import (
+    trajectory_terms,
+    terms,
+    skill,
+    analogue_shift,
+    blend_trials,
+    residual_updates,
+    reliability,
 )
-KEY = "MSAE"
+
+from .selection import parameters
+
 EXPERTS = [
     "Clean1",
     "Robust1",
@@ -157,16 +157,16 @@ def upstream(z, p, u):
         axis=1,
     )
     # Each analogue set contains earlier verified observations at one station.
-    A0 = analog(d, new, y, X, f, sc, bank, 0.48, 730.0)
+    A0 = analogue_shift(d, new, y, X, f, sc, bank, 0.48, 730.0)
     confidence = (
         (1.0 - q["mask"])
         * np.clip(1.0 - 0.9 * strength, 0.1, 1.0)
         * (1.0 - 0.80 * z["stop"].astype(float))
     )
-    return f, f + A0[:, 3] * confidence
+    return f, f + A0 * confidence
 
 
-def local_inputs(z, f, g):
+def local_inputs(z):
     """Compute continuous motion memberships and the local adjustment candidates."""
     v = z["v"]
     sc = np.maximum(0.72 * z["global_sd"], z["scale"])
@@ -198,7 +198,7 @@ def local_inputs(z, f, g):
         mode[i] = vals[np.argmin(abs(vals - np.median(row)))]
         count[i] = mx
     series = np.c_[series, mode, np.clip((count - 3) / 7.0, 0.0, 1.0)]
-    return sc, delta, state, series, np.c_[f, f, g, g]
+    return sc, delta, state, series
 
 
 def residual(z, sc, base):
@@ -228,42 +228,28 @@ def residual(z, sc, base):
     dis = (np.column_stack([z[k] for k in EXPERTS]) - f[:, None]) / sc[:, None]
     X = 2.2 * np.tanh(np.stack([block, rev, 2 * dis], axis=1) / 2.2)
     assert np.isfinite(X).all()
-    return stream(z["d"], z["new"], z["y"], sc, f, X)[:, 3:6]
+    return residual_updates(z["d"], z["new"], z["y"], sc, f, X)
 
 
-def fusion(z, f, g, ablate=False):
-    """Blend the forecasts and return the signed adjustments to the baseline."""
-    # Reset the online gain and residual histories at the first scoring origin.
-    sc, delta, state, series, x = local_inputs(z, f, g)
-    v = z["v"]
-    r, _, persist = reliability(
-        pd.DataFrame({"scale": sc}),
-        pd.DataFrame(v, columns=["v" + str(j) for j in range(28)]),
-    )
-
-    def path(theta):
-        h = one(z["d"], z["new"], z["y"], sc, state, series, x, theta)
-        base = h[:, 0].copy()
-        parts = residual(z, sc, base)
-        y = base + r * np.sum(0.20 * parts, axis=1)
-        return y, base, parts, h
-
-    y, base, parts, h = path(THETA)
-    output = {KEY: y}
-    if ablate:
-        w = THETA.copy()
-        w[1] = 0.0
-        no, _, _, hh = path(w)
-        assert (hh[:, 5] == 0).all()
-        output.update(
-            NoState=no,
-            NoResidual=base,
-            NoReliability=base + np.sum(0.20 * parts, axis=1),
-        )
-    diag = dict(
-        state_share=h[:, 5],
-        analogue_weight=h[:, 2],
-        local_mm=h[:, 4],
+def fusion(z, f, g, inputs, config, *, global_only=False):
+    """Replay one candidate from the first reporting origin at each station."""
+    sc, delta, state, series = inputs
+    theta = parameters(config)
+    if global_only:
+        theta[1] = 0.0
+    h = blend_trials(z["d"], z["new"], z["y"], sc, state, series, f, g, theta)
+    base = h[:, 0].copy()
+    parts = residual(z, sc, base)
+    r, persist = reliability(sc, z["v"])
+    return dict(
+        baseline=base,
+        forecast=base + r * np.sum(0.20 * parts, axis=1),
+        analogue_weight=h[:, 1],
+        local_mm=h[:, 2],
+        state_share=h[:, 3],
+        effective_history=h[:, 4],
+        absolute_score=h[:, 5],
+        squared_score=h[:, 6],
         change_score=delta,
         persistence=persist,
         reliability_scale=r,
@@ -271,7 +257,6 @@ def fusion(z, f, g, ablate=False):
         reversal_mm=0.20 * r * parts[:, 1],
         disagreement_mm=0.20 * r * parts[:, 2],
     )
-    return output, base, diag
 
 
 def select(z, m):

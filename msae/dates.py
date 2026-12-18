@@ -3,8 +3,6 @@
 import numpy as np
 import pandas as pd
 
-H = np.arange(1, 8)
-
 
 def jan(year):
     return int(np.datetime64(f"{year}-01-01", "D").astype(int))

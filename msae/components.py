@@ -1,7 +1,7 @@
 """Hydrological context, analogue retrieval and chronological forecast updates."""
 
-"""Exact existing functions for the fixed motion features and historical analog estimates."""
-import numpy as np, pandas as pd
+import numpy as np
+import pandas as pd
 from scipy.special import expit
 from numba import njit
 from .dates import epoch
@@ -90,7 +90,7 @@ def context(z, raw=None):
             (b - b.rolling(90, min_periods=28).median())
             / b.rolling(90, min_periods=28).std().clip(lower=0.01)
         ).median(1)
-    # Relative recent decline in the locally observed driver. This feature does not assume identical mechanics.
+    # Positive changes denote drawdown, head rise or snowpack depletion.
     fast = -h.diff(3)
     mid = -h.diff(7)
     fast = fast / fast.abs().shift(1).rolling(360, min_periods=30).quantile(0.9).clip(
@@ -134,7 +134,7 @@ def motion_terms(z, raw=None):
     peer = (1 - directional) * share
     single = (1 - directional) * (1 - share)
     h1 = 0.46 * z["Clean1"] + 0.33 * z["CatL1"] + 0.21 * z["Extra1"]
-    # Mean-reversion signal after brief noise. Use leads already observed before issuance.
+    # Mean-reversion signal after brief noise. Use only increments available at issue time.
     anti = (
         0.50 * v[:, 1] + 0.30 * v[:, 2] + 0.20 * v[:, 3] - np.median(v[:, 4:18], axis=1)
     ).clip(-2 * sd, 2 * sd)
@@ -160,7 +160,7 @@ def motion_terms(z, raw=None):
     persistent = np.tanh((now - center) / sd) * np.tanh((v[:, 1] - center) / sd)
     stay = expit(2.4 * (persistent - 0.16))
     short = 0.74 * z["Inertia1"] + 0.14 * z["RelTree"] + 0.12 * z["RelCat"]
-    # High acceleration can outgrow the historical median; do not propagate a sharp isolated sign reversal.
+    # Limit the effect of a sharp isolated sign reversal.
     trend = 0.13 * (z["CatL1"] - short) + 0.08 * (z["PoolL2"] - short)
     reverse = expit(5 * (-now / (abs(center) + 0.5) - 0.34)) * expit(
         3 * (abs(center) / sd - 0.55)
@@ -221,7 +221,7 @@ def trajectory_terms(z, raw=None):
     sd = z["sd"]
     p = q["pressure"]
     ctr = z["a"][:, 0]
-    # Ordinary observations: a robust central forecast and the short time variation of the reported level.
+    # Combine the local forecast with short-term variation in the reported level.
     quiet = (
         0.46 * z["Clean1"]
         + 0.29 * z["CatL1"]
@@ -383,12 +383,12 @@ def skill(d, new, base, step, y, sc, tau):
 
 
 @njit
-def analog(d, new, y, X, f, sc, library, band, life):
+def analogue_shift(d, new, y, X, f, sc, library, band, life):
     """Retrieve station-specific analogues from previously verified forecasts."""
     # Conditional empirical distribution. Calendar decay, motion distance and bounded tails.
     n = len(d)
     p = library.shape[1]
-    shift = np.zeros((n, 5))
+    shift = np.zeros(n)
     start = 0
     for i in range(n):
         if new[i]:
@@ -396,10 +396,8 @@ def analog(d, new, y, X, f, sc, library, band, life):
         size = i - start
         if size < 15:
             continue
-        ww = np.zeros(size)
         mass = 0.0
         en = 0.0
-        avg = 0.0
         benefit = np.zeros(p)
         energy = np.zeros(p)
         for j in range(start, i):
@@ -409,10 +407,8 @@ def analog(d, new, y, X, f, sc, library, band, life):
             for h in range(X.shape[1]):
                 dist += (X[j, h] - X[i, h]) ** 2
             w = np.exp(-(d[i] - d[j]) / life) / (1.0 + dist / (band * band)) ** 2
-            ww[j - start] = w
             mass += w
             en += w * w
-            avg += w * max(-2.8, min(2.8, (y[j] - f[i]) / sc[i]))
             r = max(-3.0, min(3.0, (y[j] - f[j]) / sc[j]))
             for h in range(p):
                 step = max(-1.5, min(1.5, (library[j, h] - f[j]) / sc[j]))
@@ -423,56 +419,32 @@ def analog(d, new, y, X, f, sc, library, band, life):
             continue
         ess = mass**2 / en
         trust = ess / (ess + 30.0) * mass / (mass + 1.5)
-        # Weighted median of observed signed increments, no temporal interpolation.
-        # Locate around the forecast by monotone bisection with a bounded domain.
-        lo = f[i] - 2.8 * sc[i]
-        hi = f[i] + 2.8 * sc[i]
-        for b in range(24):
-            mid = (lo + hi) / 2.0
-            sw = 0.0
-            for j in range(start, i):
-                if y[j] <= mid:
-                    sw += ww[j - start]
-            if sw >= mass * 0.5:
-                hi = mid
-            else:
-                lo = mid
-        med = ((lo + hi) * 0.5 - f[i]) / sc[i]
-        center = avg / mass
-        tot = 0.0
-        sumw = 0.0
         pos = 0.0
         count = 0.0
         for h in range(p):
             step = max(-1.5, min(1.5, (library[i, h] - f[i]) / sc[i]))
             score = benefit[h] / np.sqrt(energy[h] + 0.0004 * mass + 0.00001)
-            x = np.exp(max(-6.0, min(4.0, 1.25 * score)))
-            tot += x * step
-            sumw += x
             if score > 0.35:
                 pos += step * (score - 0.35)
                 count += score - 0.35
-        shift[i, 0] = trust * sc[i] * center
-        shift[i, 1] = trust * sc[i] * med
-        shift[i, 2] = trust * sc[i] * tot / (1.0 + sumw)
-        shift[i, 3] = trust * sc[i] * pos / (1.0 + count)
-        shift[i, 4] = ess
+        shift[i] = trust * sc[i] * pos / (1.0 + count)
     return shift
 
 
 @njit
-def one(days, new, y, sc, state, bank, x, choice):
+def blend_trials(days, new, y, sc, state, bank, f, g, choice):
     """Combine verified gains under absolute and squared loss before observing the next outcome."""
     half, alpha, amp, floor, look, kind = choice
     n = len(y)
-    out = np.zeros((n, 6))
-    # A global memory and three soft state cells, two loss types per cell.
-    gain = np.zeros((4, 2, 14))
-    sq = np.zeros((4, 2, 14))
+    # Trial zero compares the reference and analogue in millimetres.
+    # Trials 1 to 11 compare local changes on a standardised scale.
+    out = np.zeros((n, 7))
+    gain = np.zeros((4, 2, 12))
+    sq = np.zeros((4, 2, 12))
     size = np.zeros(4)
-    moves = np.zeros(14)
-    trials = np.zeros(14)
-    weights = np.zeros(14)
+    moves = np.zeros(12)
+    trials = np.zeros(12)
+    weights = np.zeros(12)
     nobs = 0
     for i in range(n):
         if new[i]:
@@ -493,8 +465,8 @@ def one(days, new, y, sc, state, bank, x, choice):
         for j in range(3):
             support += state[i, j] * size[j + 1]
         local = alpha * support / (support + 8.0)
-        for k in range(14):
-            if k >= 3 and amp == 0.0:
+        for k in range(12):
+            if k > 0 and amp == 0.0:
                 weights[k] = 0.0
                 continue
             r = 5.0
@@ -509,21 +481,21 @@ def one(days, new, y, sc, state, bank, x, choice):
                             / np.sqrt(sq[l + 1, j, k] + 1.0e-24)
                         )
                     z = (1.0 - local) * z + local * level
+                if k == 0:
+                    out[i, 5 + j] = z
                 r = min(r, z)
-            if k < 3:
+            if k == 0:
                 weights[k] = max(0.0, min(1.0, r)) if nobs >= 14 else 0.0
             else:
                 weights[k] = max(0.0, min(2.0, r - floor)) if nobs >= 14 else 0.0
-        core = x[i, 0]
-        for j in range(3):
-            moves[j] = x[i, j + 1] - x[i, j]
-            core += weights[j] * moves[j]
-            trials[j] = x[i, j]
+        trials[0] = f[i]
+        moves[0] = g[i] - f[i]
+        core = f[i] + weights[0] * moves[0]
         total = 0.0
         sumw = 0.0
-        for k in range(3, 14):
-            ix = k - 3
-            # The local experts are bounded relative to the current rollback point.
+        for k in range(1, 12):
+            ix = k - 1
+            # The local experts are bounded relative to the initial blend.
             step = look * max(-1.25 * sc[i], min(1.25 * sc[i], bank[i, ix] - core))
             if ix == 10:
                 step *= bank[i, 11]
@@ -535,9 +507,10 @@ def one(days, new, y, sc, state, bank, x, choice):
             sumw += weights[k]
         extra = amp * total / (1.0 + sumw)
         out[i, 0] = core + extra
-        out[i, 1:4] = weights[:3]
-        out[i, 4] = extra
-        out[i, 5] = local
+        out[i, 1] = weights[0]
+        out[i, 2] = extra
+        out[i, 3] = local
+        out[i, 4] = support
         if not np.isfinite(y[i]):
             continue
         nobs += 1
@@ -546,12 +519,12 @@ def one(days, new, y, sc, state, bank, x, choice):
             size[l] += amount
             if amount == 0.0:
                 continue
-            for k in range(14):
-                if k >= 3 and amp == 0.0:
+            for k in range(12):
+                if k > 0 and amp == 0.0:
                     continue
                 r = y[i] - trials[k]
                 t = y[i] - (trials[k] + moves[k])
-                if k >= 3:
+                if k > 0:
                     # Limit the leverage of isolated spikes for the added local expert layer.
                     r = max(-3.0, min(3.0, r / sc[i]))
                     t = max(-3.0, min(3.0, t / sc[i]))
@@ -563,11 +536,11 @@ def one(days, new, y, sc, state, bank, x, choice):
 
 
 @njit
-def stream(day, start, y, sc, f, X):
+def residual_updates(day, start, y, sc, f, X):
     """Predict three residual components and update their coefficients after verification."""
     n = len(day)
     p = X.shape[2]
-    out = np.zeros((n, 6))
+    out = np.zeros((n, 3))
     life = np.array([210.0, 130.0, 180.0])
     coef = np.zeros((3, p))
     cov = np.zeros((3, p, p))
@@ -600,10 +573,9 @@ def stream(day, start, y, sc, f, X):
                         cov[k, j, l] += (1.0 - lam * lam) * 0.008
                     px[j] += cov[k, j, l] * X[i, k, l]
                 h += px[j] * X[i, k, j]
-            # Bounded influence and posterior contraction toward the anchor.
+            # Emit the bounded correction before updating on the verified outcome.
             raw = max(-0.72, min(0.72, mu)) * sc[i] if count >= 24 else 0.0
-            out[i, k] = raw / (1.0 + 18.0 * h)
-            out[i, 3 + k] = raw
+            out[i, k] = raw
             if np.isfinite(y[i]):
                 residual = (y[i] - f[i]) / sc[i] - mu
                 noise = max(1.0, abs(residual) / 2.25)
@@ -616,21 +588,14 @@ def stream(day, start, y, sc, f, X):
     return out
 
 
-def reliability(h, u):
-    """Compute reliability from weekly persistence and the recent standardised departure."""
-    v = u[["v" + str(i) for i in range(28)]].to_numpy()
+def reliability(sc, v):
+    """Return reliability and persistence from the 28 most recent increments."""
     center = np.median(v[:, 7:], axis=1)
-    scale = np.maximum(
-        1.4826 * np.median(abs(v[:, 7:] - center[:, None]), axis=1), h.scale.values
-    )
+    scale = np.maximum(1.4826 * np.median(abs(v[:, 7:] - center[:, None]), axis=1), sc)
     z = np.max(abs(v[:, :7] - center[:, None]), axis=1) / scale
     motion = v[:, :7]
     energy = (motion**2).mean(1)
     persistent = np.divide(
-        motion.mean(1) ** 2, energy, out=np.zeros(len(h)), where=energy > 0
+        motion.mean(1) ** 2, energy, out=np.zeros(len(v)), where=energy > 0
     ).clip(0.0, 1.0)
-    return (
-        4.0 / (4.0 + z * z * (1.0 - persistent) ** 2),
-        4.0 / (4.0 + z * z),
-        persistent,
-    )
+    return 4.0 / (4.0 + z * z * (1.0 - persistent) ** 2), persistent

@@ -1,8 +1,8 @@
 """Lagged motion summaries, station context and robust regression."""
 
-import numpy as np, pandas as pd
-from scipy.special import expit
-from .dates import H, epoch
+import numpy as np
+import pandas as pd
+from .dates import epoch
 
 
 def features(st, p, met):
@@ -54,18 +54,6 @@ def features(st, p, met):
     trend = 0.5 * X["med7"] + 0.5 * np.median(
         np.stack([X["avg7"], X["med5"], X["avg14"]]), axis=0
     )
-    loc = expit(4 * rho + 2.1 * noise - 1.5)
-    drift = long * (1 - loc) + loc * trend
-    fast = short - drift
-    damp = np.cumsum(np.exp(-np.arange(7)[None, :] / (1 + 3 * loc[:, None])), axis=1)
-    level = np.clip(X["level3"], -3 * scale, 3 * scale)
-    anchor = (
-        H * drift[:, None]
-        + damp * (loc * fast)[:, None]
-        + (0.55 * (1 - loc) * level)[:, None]
-    )
-    steadv = H * X["avg7"][:, None]
-    medv = H * X["med7"][:, None]
     # Causal estimates of a level excursion and changes confirmed by other sensors.
     zz = []
     for k in p:
@@ -110,14 +98,7 @@ def features(st, p, met):
         long,
         change[:, :3].mean(1),
     ]
-    return (
-        ids,
-        days,
-        x,
-        x0,
-        aux,
-        dict(Zero=anchor * 0, Speed7=steadv, Median7=medv, Trend=anchor),
-    )
+    return ids, days, x, x0, aux
 
 
 def robust(X, y, Z, reg=55):

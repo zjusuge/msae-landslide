@@ -1,6 +1,6 @@
 """Fit one-day annual prediction models, including the historical warm-up."""
 
-import numpy as np, pandas as pd
+import numpy as np
 from scipy.special import expit
 from .dates import jan
 from .features import features, norm, robust
@@ -12,7 +12,7 @@ SEED = 5612
 
 def prepare(p, u, k):
     """Align the station history, lagged hydrology and next-day target."""
-    ids, d, x, x0, a, _ = features(k, p, u)
+    ids, d, x, x0, a = features(k, p, u)
     v = p.diff()
     lag = v[k].to_numpy()[ids[:, None] - np.arange(28)]
     y = (p[k].shift(-1) - p[k]).to_numpy()[ids]
@@ -44,7 +44,6 @@ def prepare(p, u, k):
     center = a[:, 0]
     now = lag[:, 0]
     speed = lag[:, :3].mean(1)
-    median = np.median(lag[:, :7], axis=1)
     z = (lag - center[:, None]) / sd[:, None]
     support = expit(2.2 * (np.tanh(z[:, 0]) * np.tanh(z[:, 1]) - 0.08))
     # Use a fast estimate only for a small, repeatedly confirmed innovation.
@@ -71,7 +70,7 @@ def prepare(p, u, k):
         (trend - center) / sd,
         (speed - center) / sd,
         (anchor - center) / sd,
-        (neigh := neighbors[:, 0] - neighbors[:, 2]) / sd,
+        (neighbors[:, 0] - neighbors[:, 2]) / sd,
         a[:, [2, 3, 7, 8]],
         a[:, 10] / sd,
         sd / (np.abs(center) + sd),
@@ -179,7 +178,6 @@ def fit(p, u, first_year, start_year):
     parts = []
     for yr in range(first_year, p.index[-1].year + 1):
         t = jan(yr)
-        sub = []
         c = []
         meta = []
         for k, z in raw.items():
