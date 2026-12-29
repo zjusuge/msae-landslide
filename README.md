@@ -1,15 +1,16 @@
 # MSAE
 
-The motion-state adaptive ensemble (MSAE) forecasts the signed change in displacement between two consecutive days. The forecast is in millimetres. Adding it to the position at issue gives the predicted position on the next day.
+The motion-state adaptive ensemble (MSAE) forecasts the signed increment in landslide displacement for the next day in millimetres. Adding the increment to the last observed position gives the predicted position. Each forecast includes the reference, the analogue, both gain scores, the weight assigned to the analogue and the individual corrections.
 
 ## Forecast from daily records
 
-The reference environment uses Python 3.13.5 on a CPU. Install the pinned dependencies with `python -m pip install -r requirements.txt` and import the module from the repository root. The first call compiles the numerical update routines.
+The reference environment uses Python 3.13.5 on a CPU. Install the pinned dependencies with `python -m pip install -r requirements.txt` and import the module from the repository root. The first call compiles the numerical update routines. The following example uses the two input frames described below.
 
 ```python
 from msae import forecast
 
-daily = forecast(positions, observations, first_year=2019, start_year=2021)
+inputs = dict(positions=positions, observations=observations, first_year=2019, start_year=2021)
+daily = forecast(**inputs)
 latest = daily.groupby("station").tail(1)
 print(latest[["station", "origin", "target", "forecast"]])
 ```
@@ -17,7 +18,7 @@ print(latest[["station", "origin", "target", "forecast"]])
 Supply two numeric pandas DataFrames for one slope. Both must use the same complete, strictly increasing daily calendar without time zones. Preserve gaps as `NaN`. Use unique string column names.
 
 * `positions` contains cumulative displacement in mm, one column per station. A forecast requires 29 consecutive positions through the issue day. A missing target leaves the forecast available and its error undefined.
-* `observations` contains measurements and trailing summaries on the **measurement date**. The default cutoff is the previous day. Pass unshifted inputs. The model applies the lag once.
+* `observations` contains measurements and trailing summaries on the **measurement date**. For an issue date of 10 June, the default uses environmental measurements through 9 June and displacement observations through 10 June to predict the increment on 11 June. Pass unshifted inputs so the model applies the lag once.
 * `first_year` starts the historical forecast library and defaults to two years before `start_year`. Each station needs at least 90 eligible training targets before an annual fit. The fusion and residual histories start in `start_year`.
 
 Use one primary hydrological driver per slope. Column order matters when reproducing fitted trees. The following conventions specify the input preparation used with each driver.
@@ -30,22 +31,27 @@ Use one primary hydrological driver per slope. Column order matters when reprodu
 
 The three input families use the same prediction equations. A positive hydrological change denotes reservoir drawdown, a decrease in standardised depth to water, or snowpack depletion. The index uses the preceding 360 days to scale each change and takes its neutral value of 0.5 when unavailable.
 
-## From the reference to the issued forecast
+## From measurements to a forecast
 
-| Calculation | Implementation | Equations |
-| --- | --- | --- |
-| Daily predictors, annual estimates and hydrological conditioning | [features](msae/features.py), [annual](msae/annual.py), [context and motion terms](msae/components.py) | 1–5, S1–S6 |
-| Trajectory matching and analogue shrinkage | `upstream` in [model](msae/model.py) and `analogue_shift` in [components](msae/components.py) | 6–8, S7–S9 |
-| Motion memberships, gain histories and bounded local trials | `local_inputs` and `blend_trials` | 9–14, S10–S12 |
-| Recursive correction and reliability | `residual`, `residual_updates`, `reliability` and `fusion` | 15–19, S13–S17 |
-| Group contributions and pair interactions | [attribution](msae/attribution.py) | 20–22, S18–S19 |
-| Paired refits, station averaging and configuration bounds | [forecast](msae/forecast.py) and [selection](msae/selection.py) | 23–24, S20 |
+MSAE estimates how much a historical analogue can improve a hydrologically conditioned reference. Three calculations determine its contribution.
 
-The analogue search starts after 15 earlier forecasts at that station. Only verified outcomes supply evidence. Kernel weight declines with trajectory distance and elapsed time. The distance bandwidth is 0.48 and the exponential time scale is 730 days. Total kernel weight and the effective number of matches jointly determine shrinkage.
+1. **Trajectory matching.** Earlier trajectories supply evidence about which predictors improved on the reference. Their current estimates determine the direction of the adjustment. Its magnitude decreases when the total similarity weight or the effective number of matches is small.
+2. **Motion-state adaptation.** The three most recent daily increments are compared with the preceding seven. Memberships in falling, steady and rising motion states determine how much verified evidence from similar states contributes alongside the station record.
+3. **Dual-loss weighting.** The lower of the two standardised gain scores under absolute and squared loss sets the analogue weight. If the scores disagree in sign, the initial blend retains the reference. Bounded local adjustments and three reliability-weighted residual terms then yield the issued forecast.
 
-A motion score compares the latest three-day mean increment with the preceding seven-day mean. The three membership values describe falling, steady and rising increments. The model blends the station-wide and state-specific gain histories separately for absolute and squared loss. Following 14 verified outcomes, the lower score sets the analogue weight, clipped to [0, 1]. A positive weight changes the blend only when the two forecasts differ.
+| Operation | Entry points | Main equations | Supplementary equations |
+| --- | --- | --- | --- |
+| Signed daily increment and forecast composition | [`forecast`](msae/forecast.py), [`fusion`](msae/model.py) | 1, 2 | |
+| Motion scales and conditioned reference | [features](msae/features.py), [annual fits](msae/annual.py), [`context`, `motion_terms`](msae/components.py) | 3, 4 | S1–S6, S21 |
+| Trajectory similarity and analogue adjustment | [`upstream`](msae/model.py), [`analogue_shift`](msae/components.py) | 5, 6 | S7–S9 |
+| State memberships, gain scores and local adjustment | [`local_inputs`](msae/model.py), [`blend_trials`](msae/components.py) | 7–10 | S10–S12 |
+| Recursive correction, reliability and adjustment bounds | [`residual`, `fusion`](msae/model.py), [`residual_updates`, `reliability`](msae/components.py), [`adjustment_bound`](msae/selection.py) | 11 | S13–S17, S20, S22–S24 |
+| Group contributions, interactions and response curvature | [`reference_dates`, `attribution`, `band_departures`](msae/attribution.py) | 12, 13 | S18, S19, S25 |
+| Paired refits and station-averaged errors | [`forecast`](msae/forecast.py), [`station_errors`](msae/selection.py) | 14, 15 | |
 
-The three residual channels learn from verified outcomes from the start. They contribute after 24 outcomes and have half-lives of 210, 130 and 180 days. Calendar decay continues across gaps. Each reported residual term includes the common reliability factor and the 0.20 multiplier.
+The analogue search begins after 15 earlier forecast origins at the same station. A trajectory contributes to the gain history when its outcome is known. The distance bandwidth is 0.48 and the exponential time scale is 730 days. The analogue and local trial weights become active after 14 verified outcomes. The analogue weight lies in [0, 1]. Its effect on the forecast, in mm, is the weight times the difference between the analogue and the reference.
+
+The persistence, reversal and disagreement channels update after each verified outcome. They contribute after 24 outcomes and have half-lives of 210, 130 and 180 days. Calendar decay continues across gaps. Each reported residual term includes the common reliability factor and the 0.20 multiplier. The following identities check the forecast in its original units.
 
 ```python
 import numpy as np
@@ -58,7 +64,7 @@ np.testing.assert_allclose(daily.forecast, daily.baseline + correction, atol=1e-
 
 ## Configuration and timing
 
-The default fixed configuration is 35. It uses the six motion trials. All reported annual expert fits use seed 5612. `parameters(i)` returns the full-precision half-life, maximum state share, local amplitude, gain threshold, trial step and trial-set code. IDs 0 to 3 are the global and three state-dependent controls. IDs 4 to 63 use the first 60 draws of a scrambled six-dimensional Sobol design of size 64 with seed 5675. Trial-set codes 0, 1 and 2 select the combined, motion and expert sets with 11, 6 and 5 trials, respectively. `adjustment_bound(i)` returns the maximum distance from the initial blend in local scale units.
+The fixed configuration (ID 35) uses six motion trials. Pass a target-year schedule to reproduce annual selection. Annual expert fits use seed 5612. `parameters(i)` returns the full-precision half-life, maximum state share, local amplitude, gain threshold, trial step and trial-set code. IDs 0 to 3 are the global and three state-dependent controls. IDs 4 to 63 use the first 60 draws of a scrambled six-dimensional Sobol design of size 64 with seed 5675. Trial-set codes 0, 1 and 2 select the combined, motion and expert sets with 11, 6 and 5 trials, respectively. `adjustment_bound(i)` returns the maximum distance from the initial blend in local scale units.
 
 Annual fitting uses outcomes verified before 1 January of the **issue year**. Annual fusion selection uses outcomes verified before 1 January of the **target year**. A forecast issued on 31 December retains that year's fitted experts and uses the next year's fusion decision. Each candidate maintains its own gain and residual history from the first reporting origin.
 
@@ -85,7 +91,24 @@ The selector first maximises the number of site and metric combinations in which
 * The function returns signed contributions in mm, full pair interactions in mm and absolute shares as fractions. The background plus the contributions equals the forecast. Each pair interaction is already divided between its groups. Shares are undefined when all contributions vanish.
 * `band_departures(exposure, response)` measures the three interior departures from the line through the two outer band means at each origin. Average by station before calculating the site mean for each band.
 * Use `motion_only=True` to mask environmental measurements throughout a separate refit. Use `global_only=True` to set the state share to zero. Set `observation_lag` to 3, 7, 14 or 28 days to compare earlier observation cutoffs. Keep the same configuration or annual schedule across paired runs.
-* Align site, station and target date and retain common verified outcomes. Within each site, `station_errors(errors, stations)` computes MAE and RMSE at each station before averaging equally across stations. A positive difference between the comparator error and the full-model error indicates an improvement.
+* Match the two runs by site, station and target date. Retain common verified outcomes. Within each site, `station_errors(errors, stations)` computes MAE and RMSE at each station before averaging equally across stations. A positive difference between the comparator error and the full-model error indicates an improvement.
+
+For one site, `daily` and `motion` below contain the complete and motion-only forecasts from the same configuration or schedule. The returned vector reports the reduction in mean absolute error followed by the reduction in root mean squared error, both in mm.
+
+```python
+from msae import station_errors
+
+motion = forecast(**inputs, motion_only=True)
+keys = ["station", "origin", "target"]
+cols = keys + ["observed", "forecast"]
+pair = daily[cols].merge(
+    motion[cols], on=keys, suffixes=("_full", "_motion"), validate="one_to_one"
+).dropna()
+np.testing.assert_allclose(pair.observed_full, pair.observed_motion)
+errors = pair[["forecast_full", "forecast_motion"]].to_numpy() - pair.observed_full.to_numpy()[:, None]
+scores = station_errors(errors, pair.station)
+reduction_mm = scores[:, 1] - scores[:, 0]
+```
 
 ## Contact
 
